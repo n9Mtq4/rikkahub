@@ -145,27 +145,79 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
     }
 
     val inputState = vm.inputState
+    val context = LocalContext.current
+
+    // 单个共享图片且未开启“跳过图片编辑”时，先进入裁剪/旋转界面再附加到聊天
+    var sharedCropTempFile by remember { mutableStateOf<File?>(null) }
+    val (_, launchSharedImageCrop) = useCropLauncher(
+        onCroppedImageReady = { croppedUri ->
+            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
+        },
+        onCleanup = {
+            sharedCropTempFile?.delete()
+            sharedCropTempFile = null
+        }
+    )
 
     // 初始化输入状态（处理传入的 files 和 text 参数）
     LaunchedEffect(files, text) {
         if (files.isNotEmpty()) {
-            val localFiles = filesManager.createChatFilesByContents(files)
             val contentTypes = files.mapNotNull { file ->
                 filesManager.getFileMimeType(file)
             }
-            val parts = buildList {
-                localFiles.forEachIndexed { index, file ->
+            val imageUris = files.filterIndexed { index, _ ->
+                contentTypes.getOrNull(index)?.startsWith("image/") == true
+            }
+            val nonImageParts = buildList {
+                files.forEachIndexed { index, file ->
                     val type = contentTypes.getOrNull(index)
-                    if (type?.startsWith("image/") == true) {
-                        add(UIMessagePart.Image(url = file.toString()))
-                    } else if (type?.startsWith("video/") == true) {
-                        add(UIMessagePart.Video(url = file.toString()))
+                    if (type?.startsWith("video/") == true) {
+                        add(
+                            UIMessagePart.Video(
+                                url = filesManager.createChatFilesByContents(listOf(file)).first().toString()
+                            )
+                        )
                     } else if (type?.startsWith("audio/") == true) {
-                        add(UIMessagePart.Audio(url = file.toString()))
+                        add(
+                            UIMessagePart.Audio(
+                                url = filesManager.createChatFilesByContents(listOf(file)).first().toString()
+                            )
+                        )
                     }
                 }
             }
-            inputState.messageContent = parts
+            inputState.messageContent = nonImageParts
+
+            val shouldEditSingleImage = imageUris.size == 1 && !setting.displaySetting.skipCropImage
+            if (shouldEditSingleImage) {
+                val source = imageUris.first()
+                val tempFile = File(
+                    context.appTempFolder,
+                    "share_crop_temp_${System.currentTimeMillis()}.jpg"
+                )
+                runCatching {
+                    val converted = ImageUtils.isHeifImage(context, source) &&
+                        ImageUtils.convertHeifToJpeg(context, source, tempFile)
+                    if (!converted) {
+                        context.contentResolver.openInputStream(source)?.use { input ->
+                            tempFile.outputStream().use { output -> input.copyTo(output) }
+                        }
+                    }
+                    sharedCropTempFile = tempFile
+                    launchSharedImageCrop(tempFile.toUri())
+                }.onFailure {
+                    Log.e(
+                        "ChatPage",
+                        "Failed to prepare shared image for crop, adding directly",
+                        it
+                    )
+                    sharedCropTempFile?.delete()
+                    sharedCropTempFile = null
+                    inputState.addImages(filesManager.createChatFilesByContents(imageUris))
+                }
+            } else if (imageUris.isNotEmpty()) {
+                inputState.addImages(filesManager.createChatFilesByContents(imageUris))
+            }
         }
         text?.base64Decode()?.let { decodedText ->
             if (decodedText.isNotEmpty()) {
